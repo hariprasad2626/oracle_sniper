@@ -292,9 +292,9 @@ def create_instance(identity, compute, network):
         shape=SHAPE,
         shape_config=shape_config,
         subnet_id=subnet,
-        source_details=oci.core.models.ImageSourceDetails(
+        source_details=oci.core.models.InstanceSourceViaImageDetails(
             image_id=image,
-            boot_volume_size_in_bytes=BOOT_VOLUME_GB * 1024**3,
+            boot_volume_size_in_gbs=BOOT_VOLUME_GB,
         ),
         ssh_authorized_keys=SSH_PUBLIC_KEY,
         display_name=DISPLAY_NAME,
