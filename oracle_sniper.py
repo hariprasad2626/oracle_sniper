@@ -284,7 +284,7 @@ def create_instance(identity, compute, network):
     if IS_FLEX:
         for oc, mem in SHAPE_CONFIGS:
             if oc:
-                shape_config = oci.core.models.ShapeConfig(ocpus=oc, memoryInBests=mem * 1024**3)
+                shape_config = oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=oc, memory_in_gbs=mem)
                 break
     create_details = oci.core.models.LaunchInstanceDetails(
         compartment_id=COMPARTMENT,
