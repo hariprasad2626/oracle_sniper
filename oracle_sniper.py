@@ -296,9 +296,8 @@ def create_instance(identity, compute, network):
             image_id=image,
             boot_volume_size_in_gbs=BOOT_VOLUME_GB,
         ),
-        ssh_authorized_keys=SSH_PUBLIC_KEY,
         display_name=DISPLAY_NAME,
-        metadata={"startup_config": '{"version": "1.0"}'},
+        metadata={"startup_config": '{"version": "1.0"}', "ssh_authorized_keys": SSH_PUBLIC_KEY},
     )
 
     for attempt in range(10):
