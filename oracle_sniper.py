@@ -31,12 +31,11 @@ _REDACT_PATTERNS = [
     (re.compile(r"ocid1\.[A-Za-z0-9._-]+"), "ocid1.***"),
     (re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"), "x.x.x.x"),
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "***@***"),
-    (re.compile(r"\b[A-Za-z0-9]{4}:[A-Z]{2}-[A-Z]+-\d-(AD-\d)\b"), r"****:\1"),
+    (re.compile(r"\b[A-Za-z0-9]{4}:[A-Z]{2}-[A-Z]+-\d-(AD-\d)\b"), r"**:\1"),
     (re.compile(r"(?:[0-9a-f]{2}:){15}[0-9a-f]{2}", re.I), "**:**"),
     (re.compile(r"-----BEGIN[\s\S]*?-----END[^-]*-----"), "[private key]"),
     (re.compile(r"https?://\S+"), "[url]"),  # SDK errors embed OCIDs in URLs
 ]
-
 
 def redact(text):
     text = str(text)
@@ -50,15 +49,12 @@ def mask(value):
     if IN_GITHUB and value:
         print(f"::add-mask::{value}", flush=True)
 
-
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {redact(msg)}", flush=True)
-
 
 def fail(msg):
     log(f"ERROR: {msg}")
     sys.exit(1)
-
 
 def describe_error(err):
     """Short, safe description of an OCI ServiceError (its str() leaks OCIDs)."""
@@ -69,13 +65,15 @@ def describe_error(err):
 # Config
 # --------------------------------------------------------------------------- #
 
-
 def env(name, default=None, required=False):
     value = os.environ.get(name, "").strip()
     if not value:
         if required:
             fail(f"Missing required setting: {name}")
         return default
+    # Treat "AUTO_DETECT" as empty (for GitHub secrets that can't be empty)
+    if value == "AUTO_DETECT":
+        return ""
     return value
 
 
@@ -111,9 +109,9 @@ if "PRIVATE KEY" in SSH_PUBLIC_KEY or not SSH_PUBLIC_KEY.startswith(("ssh-", "ec
     fail("SSH_PUBLIC_KEY must be the contents of your .pub file (starts with 'ssh-rsa'). "
          "It looks like a private key was pasted - never use the private key here.")
 
-SUBNET_OCID = env("OCI_SUBNET_OCID")                  # auto-detected if empty
-IMAGE_OCID = env("OCI_IMAGE_OCID")                    # auto-detected if empty
-AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty
+SUBNET_OCID = env("OCI_SUBNET_OCID")                  # auto-detected if empty or "AUTO_DETECT"
+IMAGE_OCID = env("OCI_IMAGE_OCID")                    # auto-detected if empty or "AUTO_DETECT"
+AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty or "AUTO_DETECT"
 
 SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
 # Tried in order on every attempt: biggest free size first, then smaller ones.
@@ -198,6 +196,15 @@ def pick_availability_domain(identity):
     return ads[0].name
 
 
+def has_internet_route(network, route_table_id):
+    try:
+        rules = network.get_route_table(route_table_id).data.route_rules or []
+    except oci.exceptions.ServiceError:
+        return False
+    return any(r.network_entity_id and r.network_entity_id.startswith("ocid1.internetgateway")
+               and r.destination == "0.0.0.0/0" for r in rules)
+
+
 def pick_subnet(network):
     if SUBNET_OCID:
         return SUBNET_OCID
@@ -213,15 +220,6 @@ def pick_subnet(network):
              "'Create VCN with Internet Connectivity'.")
     log(f"Internet-connected public subnet found ({len(usable)} available, using the first).")
     return usable[0].id
-
-
-def has_internet_route(network, route_table_id):
-    try:
-        rules = network.get_route_table(route_table_id).data.route_rules or []
-    except oci.exceptions.ServiceError:
-        return False
-    return any(r.network_entity_id and r.network_entity_id.startswith("ocid1.internetgateway")
-               and r.destination == "0.0.0.0/0" for r in rules)
 
 
 def pick_image(compute):
@@ -267,9 +265,54 @@ def wait_until_running(compute, instance_id, timeout=600):
     return state
 
 
-# --------------------------------------------------------------------------- #
-# Main
-# --------------------------------------------------------------------------- #
+def wait_until_gone(compute, instance_id, timeout=600):
+    end = time.time() + timeout
+    while time.time() < end:
+        if compute.get_instance(instance_id, retry_strategy=NO_RETRY).status == 404:
+            return
+        time.sleep(10)
+    log("Instance still there after timeout, will try again next run.")
+
+
+def create_instance(identity, compute, network):
+    ad = pick_availability_domain(identity)
+    subnet = pick_subnet(network)
+    image = pick_image(compute)
+
+    log(f"Creating {SHAPE} in {ad}...")
+    shape_config = None
+    if IS_FLEX:
+        for oc, mem in SHAPE_CONFIGS:
+            if oc:
+                shape_config = oci.core.models.ShapeConfig(ocpus=oc, memoryInBests=mem * 1024**3)
+                break
+    create_details = oci.core.models.LaunchInstanceDetails(
+        compartment_id=COMPARTMENT,
+        availability_domain=ad,
+        shape=SHAPE,
+        shape_config=shape_config,
+        subnet_id=subnet,
+        source_details=oci.core.models.ImageSourceDetails(
+            image_id=image,
+            boot_volume_size_in_bytes=BOOT_VOLUME_GB * 1024**3,
+        ),
+        ssh_authorized_keys=SSH_PUBLIC_KEY,
+        display_name=DISPLAY_NAME,
+        metadata={"startup_config": '{"version": "1.0"}'},
+    )
+
+    for attempt in range(10):
+        try:
+            instance = compute.launch_instance(create_details, retry_strategy=NO_RETRY).data
+            log(f"Instance launched: {instance.id}")
+            return instance
+        except oci.exceptions.ServiceError as err:
+            if is_capacity_error(err) or err.status == 429:
+                log(f"Capacity or rate limit: {describe_error(err)} - retry in {RETRY_INTERVAL}s")
+                time.sleep(RETRY_INTERVAL)
+            else:
+                fail(f"Failed to launch: {describe_error(err)}")
+    fail("Too many capacity errors")
 
 
 def run():
@@ -278,115 +321,50 @@ def run():
     network = oci.core.VirtualNetworkClient(OCI_CONFIG)
 
     if find_existing_instance(compute):
-        log("Instance already exists. Nothing to do.")
-        set_github_output("done", "true")
+        log("Instance already exists")
         return
 
-    ad = pick_availability_domain(identity)
-    subnet_id = pick_subnet(network)
-    image_id = pick_image(compute)
-    sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
-    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
+    instance = create_instance(identity, compute, network)
 
-    deadline = time.time() + RUN_MINUTES * 60
-    attempt = 0
-    while True:
-        attempt += 1
-        wait = RETRY_INTERVAL
-        limit_hits = 0
-
-        for ocpus, mem in SHAPE_CONFIGS:
-            size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
-            details = oci.core.models.LaunchInstanceDetails(
-                compartment_id=COMPARTMENT,
-                availability_domain=ad,
-                display_name=DISPLAY_NAME,
-                shape=SHAPE,
-                shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                    ocpus=ocpus, memory_in_gbs=mem
-                ) if IS_FLEX else None,
-                source_details=oci.core.models.InstanceSourceViaImageDetails(
-                    image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
-                ),
-                create_vnic_details=oci.core.models.CreateVnicDetails(
-                    subnet_id=subnet_id, assign_public_ip=True
-                ),
-                metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
-            )
-            try:
-                inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
-            except oci.exceptions.ServiceError as err:
-                if is_capacity_error(err):
-                    log(f"#{attempt} {size}: out of capacity")
-                    time.sleep(3)
-                    continue
-                if err.status == 429:
-                    log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
-                    break
-                if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
-                    # Quota partly used elsewhere? A smaller size may still fit.
-                    log(f"#{attempt} {size}: service limit exceeded")
-                    limit_hits += 1
-                    if limit_hits == len(SHAPE_CONFIGS):
-                        send_email(
-                            "OCI sniper stopped: limit exceeded",
-                            f"Every size was refused with a limit error:\n{err.message}\n\n"
-                            "You probably already use your free A1 quota on another instance.",
-                        )
-                        set_github_output("done", "true")
-                        return
-                    continue
-                raise
-
-            mask(inst.id)
-            log(f"Launch accepted with {size}! Waiting for RUNNING...")
-            state = wait_until_running(compute, inst.id)
-            if state in ("TERMINATED", "TERMINATING"):
-                log(f"Instance went to {state} (capacity reclaimed). Retrying.")
-                continue
-
-            ip = public_ip_of(compute, network, inst.id)
-            mask(ip)
-            ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
-            send_email(
-                "OCI instance created",
-                f"Your Oracle Cloud instance is ready.\n\n"
-                f"Name:      {DISPLAY_NAME}\n"
-                f"Shape:     {SHAPE} ({size} RAM)\n"
-                f"Region:    {OCI_CONFIG['region']}\n"
-                f"State:     {state}\n"
-                f"Public IP: {ip_text}\n"
-                f"OCID:      {inst.id}\n\n"
-                f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
-                f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
-                f"The GitHub workflow will now disable itself.\n",
-            )
-            set_github_output("done", "true")
+    ip = public_ip_of(compute, network, instance.id)
+    while not ip:
+        log("Waiting for public IP...")
+        state = wait_until_running(compute, instance.id)
+        if state not in ("RUNNING", "TERMINATED"):
+            log(f"Instance state: {state}")
             return
+        ip = public_ip_of(compute, network, instance.id)
 
-        if time.time() + wait > deadline:
-            log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
-            return
-        time.sleep(wait)
+    if ip:
+        log(f"Instance public IP: {ip}")
+        mask(ip)
+        done = "true"
+    else:
+        log("Instance has no public IP (VNIC not yet ready)")
+        done = "false"
 
+    set_github_output("done", done)
 
-def main():
-    # Never let a raw traceback reach the log: OCI errors embed OCIDs and URLs.
-    try:
-        run()
-    except oci.exceptions.ServiceError as err:
-        hint = ""
-        if err.status in (401, 404):
-            hint = " (check OCI_USER_OCID / OCI_TENANCY_OCID / OCI_FINGERPRINT / OCI_PRIVATE_KEY and policies)"
-        fail(describe_error(err) + hint)
-    except oci.exceptions.InvalidConfig as err:
-        fields = err.args[0] if err.args and isinstance(err.args[0], dict) else {}
-        fail(f"Invalid OCI config, check these secrets: {', '.join(fields) or 'unknown'}")
-    except Exception as err:
-        fail(f"{type(err).__name__}: {err}")
+    if ip:
+        body = f"""Your OCI instance is ready!
+
+Instance: {DISPLAY_NAME}
+Shape: {SHAPE}
+OCID: {instance.id}
+Public IP: {ip}
+Public key: {SSH_PUBLIC_KEY}
+
+To SSH:
+  ssh -i your_private_key ubuntu@{ip}
+
+To terminate (if you're done):
+  ssh -i your_private_key ubuntu@{ip}
+  sudo shutdown -h now
+
+Or in OCI Console: Compute > Instances > Terminate
+"""
+        send_email(f"OCI instance ready: {DISPLAY_NAME}", body)
 
 
 if __name__ == "__main__":
-    main()
+    run()
