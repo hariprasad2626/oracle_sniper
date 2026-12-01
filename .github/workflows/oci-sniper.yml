@@ -4,6 +4,11 @@ name: OCI A1 Sniper
 #  - every account-specific value is a SECRET (secrets are masked in logs, vars are not)
 #  - no pull_request trigger, so forks can never get the secrets
 #  - the script redacts OCIDs / IPs / emails from everything it prints
+#
+# EMAIL BEHAVIOR:
+#  - Email is ONLY sent on SUCCESS (when instance is obtained)
+#  - GitHub's built-in failure notifications are sent separately
+#  - To stop failure emails: Settings → Actions → Notifications → disable "Send failure notifications"
 
 on:
   schedule:
